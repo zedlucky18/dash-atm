@@ -1,0 +1,16 @@
+ALTER TABLE terminal_cash_information OWNER TO timlesdev;
+ALTER TABLE terminal_maintenance OWNER TO timlesdev;
+ALTER TABLE user_sessions OWNER TO timlesdev;
+ALTER TABLE execution_summary OWNER TO timlesdev;
+ALTER TABLE log_events OWNER TO timlesdev;
+ALTER TABLE regional_atm_counts OWNER TO timlesdev;
+ALTER TABLE password_reset_tokens OWNER TO timlesdev;
+ALTER TABLE user_audit_log OWNER TO timlesdev;
+ALTER TABLE terminal_details OWNER TO timlesdev;
+ALTER TABLE atm_masters OWNER TO timlesdev;
+ALTER TABLE atm_notifications OWNER TO timlesdev;
+ALTER TABLE atm_status_history OWNER TO timlesdev;
+ALTER TABLE users OWNER TO timlesdev;
+GRANT ALL PRIVILEGES ON DATABASE development_db TO timlesdev;
+GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO timlesdev;
+GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO timlesdev;

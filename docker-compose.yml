@@ -1,0 +1,175 @@
+version: '3.8'
+
+services:
+  # Backend Main API (FastAPI - Port 8000)
+  backend-main:
+    build: 
+      context: .
+      dockerfile: docker/backend-main/Dockerfile
+    container_name: atm_backend_main
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      # Database Configuration
+      - DB_HOST=localhost
+      - DB_PORT=${DB_PORT}
+      - DB_NAME=${DB_NAME}
+      - DB_USER=${DB_USER}
+      - DB_PASSWORD=${DB_PASSWORD}
+      - DATABASE_URL=${DATABASE_URL}
+      
+      # FastAPI Configuration
+      - FASTAPI_HOST=${FASTAPI_HOST}
+      - FASTAPI_PORT=${FASTAPI_PORT}
+      - FASTAPI_WORKERS=${FASTAPI_WORKERS}
+      
+      # Security Settings
+      - SECRET_KEY=${SECRET_KEY}
+      - ENVIRONMENT=${ENVIRONMENT}
+      
+      # CORS Configuration
+      - CORS_ORIGINS=${CORS_ORIGINS}
+      - CORS_ALLOW_CREDENTIALS=${CORS_ALLOW_CREDENTIALS}
+      - CORS_ALLOW_METHODS=${CORS_ALLOW_METHODS}
+      
+      # Logging Configuration
+      - LOG_LEVEL=${LOG_LEVEL}
+      - LOG_FILE=${LOG_FILE}
+      
+      # Notification Configuration
+      - NOTIFICATION_CHECK_INTERVAL=${NOTIFICATION_CHECK_INTERVAL}
+      - NOTIFICATION_CLEANUP_DAYS=${NOTIFICATION_CLEANUP_DAYS}
+      - NOTIFICATION_TIMEZONE=${NOTIFICATION_TIMEZONE}
+      - NOTIFICATION_DB_HOST=localhost
+      - NOTIFICATION_DB_PORT=${NOTIFICATION_DB_PORT}
+      - NOTIFICATION_DB_NAME=${NOTIFICATION_DB_NAME}
+      - NOTIFICATION_DB_USER=${NOTIFICATION_DB_USER}
+      - NOTIFICATION_DB_PASSWORD=${NOTIFICATION_DB_PASSWORD}
+      
+      # Email Configuration
+      - MAILJET_API_KEY=${MAILJET_API_KEY}
+      - MAILJET_SECRET_KEY=${MAILJET_SECRET_KEY}
+      - MAILJET_FROM_EMAIL=${MAILJET_FROM_EMAIL}
+      - MAILJET_FROM_NAME=${MAILJET_FROM_NAME}
+      
+      # Frontend URL
+      - FRONTEND_BASE_URL=${FRONTEND_BASE_URL}
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/v1/health"]
+      interval: 30s
+      timeout: 30s
+      start_period: 5s
+      retries: 3
+    volumes:
+      - ./logs:/app/logs
+
+  # Backend User Management API (FastAPI - Port 8001)
+  backend-user:
+    build:
+      context: .
+      dockerfile: docker/backend-user/Dockerfile
+    container_name: atm_backend_user
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      # Database Configuration
+      - DB_HOST=localhost
+      - DB_PORT=${DB_PORT}
+      - DB_NAME=${DB_NAME}
+      - DB_USER=${DB_USER}
+      - DB_PASSWORD=${DB_PASSWORD}
+      - DATABASE_URL=${DATABASE_URL}
+      
+      # User API Configuration
+      - USER_API_HOST=${USER_API_HOST}
+      - USER_API_PORT=${USER_API_PORT}
+      - USER_API_WORKERS=${USER_API_WORKERS}
+      
+      # Security Settings
+      - SECRET_KEY=${SECRET_KEY}
+      - NEXTAUTH_SECRET=${NEXTAUTH_SECRET}
+      - ENVIRONMENT=${ENVIRONMENT}
+      
+      # CORS Configuration
+      - CORS_ORIGINS=${CORS_ORIGINS}
+      - CORS_ALLOW_CREDENTIALS=${CORS_ALLOW_CREDENTIALS}
+      - CORS_ALLOW_METHODS=${CORS_ALLOW_METHODS}
+      
+      # Logging Configuration
+      - LOG_LEVEL=${LOG_LEVEL}
+      - LOG_FILE=${LOG_FILE}
+      
+      # Email Configuration
+      - MAILJET_API_KEY=${MAILJET_API_KEY}
+      - MAILJET_SECRET_KEY=${MAILJET_SECRET_KEY}
+      - MAILJET_FROM_EMAIL=${MAILJET_FROM_EMAIL}
+      - MAILJET_FROM_NAME=${MAILJET_FROM_NAME}
+      
+      # Frontend URL
+      - FRONTEND_BASE_URL=${FRONTEND_BASE_URL}
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8001/health"]
+      interval: 30s
+      timeout: 30s
+      start_period: 5s
+      retries: 3
+    volumes:
+      - ./logs:/app/logs
+
+  # Frontend Next.js Application (Port 3000)
+  frontend:
+    build:
+      context: .
+      dockerfile: docker/frontend/Dockerfile
+    container_name: atm_frontend
+    restart: unless-stopped
+    environment:
+      - NODE_ENV=${NODE_ENV}
+      - NEXT_PUBLIC_API_URL=${NEXT_PUBLIC_API_URL}
+      - NEXT_PUBLIC_USER_API_URL=${NEXT_PUBLIC_USER_API_URL}
+      - PORT=3000
+      - NEXTAUTH_SECRET=${NEXTAUTH_SECRET}
+      - FRONTEND_BASE_URL=${FRONTEND_BASE_URL}
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3000"]
+      interval: 30s
+      timeout: 30s
+      start_period: 10s
+      retries: 3
+    expose:
+      - "3000"
+    depends_on:
+      - backend-main
+      - backend-user
+    networks:
+      - atm_network
+
+  # Nginx Reverse Proxy
+  nginx:
+    image: nginx:alpine
+    container_name: atm_nginx
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - ./docker/nginx/nginx.conf:/etc/nginx/nginx.conf
+      - ./docker/nginx/conf.d:/etc/nginx/conf.d
+      - ./docker/nginx/ssl:/etc/nginx/ssl
+      - /var/www/certbot:/var/www/certbot
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost/health"]
+      interval: 30s
+      timeout: 30s
+      start_period: 10s
+      retries: 3
+    depends_on:
+      - frontend
+      - backend-main
+      - backend-user
+
+volumes:
+  postgres_data:
+    driver: local
+
+networks:
+  atm_network:
+    driver: bridge
