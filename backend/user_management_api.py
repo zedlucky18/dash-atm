@@ -3,12 +3,22 @@ User Management API for ATM Dashboard
 Provides CRUD operations, password management, session handling, and audit logging
 """
 
-from fastapi import FastAPI, HTTPException, Depends, status, Request
+from fastapi import FastAPI, HTTPException, Depends, Request, status
+# Import specific status codes to avoid Pylance issues
+HTTP_200_OK = 200
+HTTP_201_CREATED = 201
+HTTP_400_BAD_REQUEST = 400
+HTTP_401_UNAUTHORIZED = 401
+HTTP_403_FORBIDDEN = 403
+HTTP_404_NOT_FOUND = 404
+HTTP_422_UNPROCESSABLE_ENTITY = 422
+HTTP_423_LOCKED = 423
+HTTP_500_INTERNAL_SERVER_ERROR = 500
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
-from pydantic import BaseModel, EmailStr, Field
-from typing import Optional, List, Dict, Any
+from pydantic import BaseModel, EmailStr, Field, field_validator
+from typing import Optional, Dict, Any
 from datetime import datetime, timedelta, timezone
 import bcrypt
 import secrets
@@ -16,16 +26,18 @@ import jwt
 import uuid
 import json
 from enum import Enum
-import asyncio
 import logging
 import psycopg2
 from psycopg2.extras import RealDictCursor
 from dotenv import load_dotenv
 import os
 import pytz
-from typing import Union
 import hashlib
-import hmac
+import re
+from slowapi import Limiter
+from slowapi.util import get_remote_address
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from apscheduler.triggers.cron import CronTrigger
 
 # Load environment variables
 # Get the directory where this script is located
@@ -35,9 +47,26 @@ env_path = os.path.join(script_dir, '.env')
 # Load .env file from the backend directory
 load_dotenv(env_path)
 
+# Rate limiting setup
+limiter = Limiter(key_func=get_remote_address)
+
 # Setup logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+# Cleanup scheduler
+cleanup_scheduler = AsyncIOScheduler()
+
+async def periodic_cleanup():
+    """Periodic cleanup of expired sessions and tokens"""
+    try:
+        sessions_cleaned = cleanup_expired_sessions()
+        tokens_cleaned = cleanup_old_password_reset_tokens()
+        
+        if sessions_cleaned > 0 or tokens_cleaned > 0:
+            logger.info(f"Cleanup completed: {sessions_cleaned} sessions, {tokens_cleaned} tokens")
+    except Exception as e:
+        logger.error(f"Error during periodic cleanup: {e}")
 
 # Initialize on startup
 @asynccontextmanager
@@ -45,11 +74,26 @@ async def lifespan(app: FastAPI):
     # Startup
     initialize_default_users()
     
-    # Start session scheduler
+    # Start cleanup scheduler
+    try:
+        cleanup_scheduler.add_job(
+            periodic_cleanup,
+            CronTrigger(hour=2, minute=0),  # Run daily at 2 AM
+            id="cleanup_expired_data",
+            replace_existing=True
+        )
+        cleanup_scheduler.start()
+        logger.info("Cleanup scheduler started successfully")
+    except Exception as e:
+        logger.error(f"Failed to start cleanup scheduler: {e}")
+    
+    # Start session scheduler (if available)
     try:
         from session_scheduler import session_scheduler
         session_scheduler.start()
         logger.info("Session scheduler started successfully")
+    except ImportError:
+        logger.info("Session scheduler module not found, using built-in cleanup only")
     except Exception as e:
         logger.error(f"Failed to start session scheduler: {e}")
     
@@ -57,16 +101,24 @@ async def lifespan(app: FastAPI):
     
     # Shutdown
     try:
+        cleanup_scheduler.shutdown()
+        logger.info("Cleanup scheduler stopped")
+    except Exception as e:
+        logger.error(f"Error stopping cleanup scheduler: {e}")
+    
+    try:
         from session_scheduler import session_scheduler
         session_scheduler.stop()
         logger.info("Session scheduler stopped")
     except Exception as e:
         logger.error(f"Error stopping session scheduler: {e}")
-    pass
 
+# Initialize app with lifespan
 app = FastAPI(title="User Management API", version="1.0.0", lifespan=lifespan)
+app.state.limiter = limiter
+# Note: Exception handler will be added after app initialization
 
-# Add CORS middleware
+# Add CORS middleware with security headers
 app.add_middleware(
     CORSMiddleware,
     allow_origins=os.getenv('CORS_ORIGINS', 'http://localhost:3000').split(','),
@@ -75,12 +127,26 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# Add security headers middleware
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["X-XSS-Protection"] = "1; mode=block"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
+    if request.url.scheme == "https":
+        response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+    return response
+
 security = HTTPBearer()
 
 # Configuration from environment variables
 SECRET_KEY = os.getenv('JWT_SECRET_KEY')
 if not SECRET_KEY:
     raise ValueError("JWT_SECRET_KEY environment variable is required")
+assert SECRET_KEY is not None  # Type checker hint
 
 ALGORITHM = os.getenv('JWT_ALGORITHM', 'HS256')
 ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv('ACCESS_TOKEN_EXPIRE_MINUTES', '30'))
@@ -93,6 +159,7 @@ PASSWORD_RESET_TOKEN_EXPIRE_HOURS = int(os.getenv('PASSWORD_RESET_TOKEN_EXPIRE_H
 PASSWORD_RESET_SECRET = os.getenv('PASSWORD_RESET_SECRET')
 if not PASSWORD_RESET_SECRET:
     raise ValueError("PASSWORD_RESET_SECRET environment variable is required")
+assert PASSWORD_RESET_SECRET is not None  # Type checker hint
 
 # Timezone configuration
 TIMEZONE_STR = os.getenv('TIMEZONE', 'Asia/Dili')
@@ -110,7 +177,11 @@ POSTGRES_CONFIG = {
     "database": os.getenv('DB_NAME'),
     "user": os.getenv('DB_USER'),
     "password": os.getenv('DB_PASSWORD'),
-    "sslmode": "prefer"
+    "sslmode": os.getenv('DB_SSLMODE', 'require'),
+    "connect_timeout": 30,
+    "keepalives_idle": 600,
+    "keepalives_interval": 30,
+    "keepalives_count": 3
 }
 
 # Validate required database environment variables
@@ -150,6 +221,22 @@ class UserBase(BaseModel):
 
 class UserCreate(UserBase):
     password: str = Field(..., min_length=8, max_length=128)
+    
+    @field_validator('password')
+    @classmethod
+    def validate_password_strength(cls, v):
+        """Validate password strength requirements"""
+        if len(v) < 8:
+            raise ValueError('Password must be at least 8 characters long')
+        if not re.search(r'[A-Z]', v):
+            raise ValueError('Password must contain at least one uppercase letter')
+        if not re.search(r'[a-z]', v):
+            raise ValueError('Password must contain at least one lowercase letter')
+        if not re.search(r'\d', v):
+            raise ValueError('Password must contain at least one number')
+        if not re.search(r'[!@#$%^&*()_+\-=\[\]{};:\'"\\|,.<>\?]', v):
+            raise ValueError('Password must contain at least one special character')
+        return v
 
 class UserUpdate(BaseModel):
     username: Optional[str] = Field(None, min_length=3, max_length=50)
@@ -163,6 +250,22 @@ class UserUpdate(BaseModel):
 class PasswordUpdate(BaseModel):
     current_password: str
     new_password: str = Field(..., min_length=8, max_length=128)
+    
+    @field_validator('new_password')
+    @classmethod
+    def validate_password_strength(cls, v):
+        """Validate password strength requirements"""
+        if len(v) < 8:
+            raise ValueError('Password must be at least 8 characters long')
+        if not re.search(r'[A-Z]', v):
+            raise ValueError('Password must contain at least one uppercase letter')
+        if not re.search(r'[a-z]', v):
+            raise ValueError('Password must contain at least one lowercase letter')
+        if not re.search(r'\d', v):
+            raise ValueError('Password must contain at least one number')
+        if not re.search(r'[!@#$%^&*()_+\-=\[\]{};:\'"\\|,.<>\?]', v):
+            raise ValueError('Password must contain at least one special character')
+        return v
 
 class UserLogin(BaseModel):
     username: str
@@ -176,6 +279,22 @@ class ResetPasswordRequest(BaseModel):
     token: str = Field(..., min_length=1)
     new_password: str = Field(..., min_length=8, max_length=128)
     confirm_password: str = Field(..., min_length=8, max_length=128)
+    
+    @field_validator('new_password')
+    @classmethod
+    def validate_password_strength(cls, v):
+        """Validate password strength requirements"""
+        if len(v) < 8:
+            raise ValueError('Password must be at least 8 characters long')
+        if not re.search(r'[A-Z]', v):
+            raise ValueError('Password must contain at least one uppercase letter')
+        if not re.search(r'[a-z]', v):
+            raise ValueError('Password must contain at least one lowercase letter')
+        if not re.search(r'\d', v):
+            raise ValueError('Password must contain at least one number')
+        if not re.search(r'[!@#$%^&*()_+\-=\[\]{};:\'"\\|,.<>\?]', v):
+            raise ValueError('Password must contain at least one special character')
+        return v
 
     def validate_passwords_match(self):
         """Validate that passwords match"""
@@ -273,7 +392,7 @@ def get_db_connection():
     except psycopg2.Error as e:
         logger.error(f"Database connection error: {e}")
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            status_code=HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Database connection failed"
         )
 
@@ -282,6 +401,8 @@ def execute_query(query: str, params: Optional[tuple] = None, fetch: Optional[st
     try:
         with get_db_connection() as conn:
             with conn.cursor() as cursor:
+                # Log query for security audit (without sensitive params)
+                logger.debug(f"Executing query: {query[:100]}...")
                 cursor.execute(query, params or ())
                 
                 if fetch == "one":
@@ -292,10 +413,17 @@ def execute_query(query: str, params: Optional[tuple] = None, fetch: Optional[st
                     conn.commit()
                     return cursor.rowcount
     except psycopg2.Error as e:
-        logger.error(f"Database query error: {e}")
+        logger.error(f"Database query error: {str(e)[:200]}...")  # Limit error message length
+        # Don't expose internal database errors to client
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            status_code=HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Database operation failed"
+        )
+    except Exception as e:
+        logger.error(f"Unexpected database error: {str(e)[:200]}...")
+        raise HTTPException(
+            status_code=HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="An unexpected error occurred"
         )
 
 # Utility Functions
@@ -317,7 +445,7 @@ def create_access_token(data: dict, expires_delta: Optional[timedelta] = None):
     else:
         expire = datetime.now(timezone.utc) + timedelta(minutes=15)
     to_encode.update({"exp": expire})
-    encoded_jwt = jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
+    encoded_jwt = jwt.encode(to_encode, str(SECRET_KEY), algorithm=ALGORITHM)
     return encoded_jwt
 
 def create_refresh_token() -> str:
@@ -335,13 +463,13 @@ def create_password_reset_token(user_id: str, email: str) -> str:
     }
     
     # Create token with different secret for password resets
-    token = jwt.encode(payload, PASSWORD_RESET_SECRET, algorithm=ALGORITHM)
+    token = jwt.encode(payload, str(PASSWORD_RESET_SECRET), algorithm=ALGORITHM)
     return token
 
 def verify_password_reset_token(token: str) -> Optional[Dict[str, str]]:
     """Verify and decode password reset token"""
     try:
-        payload = jwt.decode(token, PASSWORD_RESET_SECRET, algorithms=[ALGORITHM])
+        payload = jwt.decode(token, str(PASSWORD_RESET_SECRET), algorithms=[ALGORITHM])
         
         # Verify token type
         if payload.get("type") != "password_reset":
@@ -357,6 +485,56 @@ def verify_password_reset_token(token: str) -> Optional[Dict[str, str]]:
 def get_client_ip(request: Request) -> str:
     """Get client IP address"""
     return request.client.host if request.client else "unknown"
+
+def sanitize_input(value: str, max_length: int = 255) -> str:
+    """Sanitize user input to prevent injection attacks"""
+    if not value:
+        return ""
+    
+    # Remove or escape potentially dangerous characters
+    value = str(value)[:max_length]
+    
+    # Remove SQL injection patterns
+    dangerous_patterns = [
+        r"[;'\"]",  # SQL injection characters
+        r"--",      # SQL comments
+        r"/\*.*?\*/",  # SQL block comments
+        r"\b(SELECT|INSERT|UPDATE|DELETE|DROP|CREATE|ALTER|EXEC|UNION)\b",  # SQL keywords
+    ]
+    
+    for pattern in dangerous_patterns:
+        value = re.sub(pattern, "", value, flags=re.IGNORECASE)
+    
+    return value.strip()
+
+def validate_uuid(uuid_string: str) -> bool:
+    """Validate UUID format"""
+    try:
+        uuid.UUID(uuid_string, version=4)
+        return True
+    except ValueError:
+        return False
+
+def safe_get_user_by_id(user_id: str) -> Optional[dict]:
+    """Safely get user by ID with validation"""
+    if not validate_uuid(user_id):
+        return None
+    
+    query = "SELECT * FROM users WHERE id = %s AND is_deleted = false"
+    return execute_query(query, (user_id,), fetch="one")
+
+def safe_get_user_by_username(username: str) -> Optional[dict]:
+    """Safely get user by username with validation"""
+    if not username or len(username) > 50:
+        return None
+    
+    # Sanitize username
+    username = sanitize_input(username, 50)
+    if not username:
+        return None
+    
+    query = "SELECT * FROM users WHERE username = %s AND is_deleted = false"
+    return execute_query(query, (username,), fetch="one")
 
 def get_dili_time() -> datetime:
     """Get current time in Dili timezone"""
@@ -400,6 +578,71 @@ def update_session_activity(user_id: str, session_token: str) -> None:
         execute_query(query, (user_id, session_token))
     except Exception as e:
         logger.error(f"Failed to update session activity: {e}")
+
+def cleanup_expired_sessions() -> int:
+    """Clean up expired sessions and return number of cleaned sessions"""
+    try:
+        query = """
+            UPDATE user_sessions 
+            SET is_active = false
+            WHERE expires_at < CURRENT_TIMESTAMP AND is_active = true
+        """
+        return execute_query(query) or 0
+    except Exception as e:
+        logger.error(f"Failed to cleanup expired sessions: {e}")
+        return 0
+
+def cleanup_old_password_reset_tokens() -> int:
+    """Clean up expired password reset tokens and return number of cleaned tokens"""
+    try:
+        query = """
+            DELETE FROM password_reset_tokens 
+            WHERE expires_at < CURRENT_TIMESTAMP OR is_used = true
+        """
+        return execute_query(query) or 0
+    except Exception as e:
+        logger.error(f"Failed to cleanup old password reset tokens: {e}")
+        return 0
+
+def validate_session_security(user_id: str, session_token: str, request: Request) -> bool:
+    """Validate session security including IP and user agent consistency"""
+    try:
+        query = """
+            SELECT ip_address, user_agent, created_at, last_accessed_at
+            FROM user_sessions 
+            WHERE user_id = %s AND session_token = %s AND is_active = true
+        """
+        session = execute_query(query, (user_id, session_token), fetch="one")
+        
+        if not session:
+            return False
+        
+        current_ip = get_client_ip(request)
+        current_user_agent = request.headers.get("user-agent", "")
+        
+        # Check for IP address changes (optional security check)
+        # In production, you might want to make this configurable
+        if session["ip_address"] != current_ip:
+            logger.warning(f"IP address change detected for user {user_id}: {session['ip_address']} -> {current_ip}")
+            # For now, allow but log. In high security environments, might want to invalidate session
+        
+        # Check for user agent changes
+        if session["user_agent"] != current_user_agent:
+            logger.warning(f"User agent change detected for user {user_id}")
+            # For now, allow but log
+        
+        # Check session age (additional security measure)
+        session_age = datetime.now(timezone.utc) - session["created_at"].replace(tzinfo=timezone.utc)
+        max_session_age = timedelta(days=30)  # Configurable
+        
+        if session_age > max_session_age:
+            logger.warning(f"Session too old for user {user_id}, forcing refresh")
+            return False
+            
+        return True
+    except Exception as e:
+        logger.error(f"Failed to validate session security: {e}")
+        return False
 
 def store_password_reset_token(user_id: str, token: str, email: str) -> None:
     """Store password reset token in database"""
@@ -482,8 +725,9 @@ async def send_password_reset_email(email: str, username: str, reset_token: str,
         # Import email service
         from email_service import email_service
         
-        # Get the base URL from the request
+        # Get the base URL for email links (used by email service)
         base_url = f"{request.url.scheme}://{request.url.netloc}"
+        logger.debug(f"Using base URL for password reset: {base_url}")
         
         # For frontend integration, use frontend URL
         # You may want to configure this in environment variables
@@ -533,39 +777,66 @@ def log_audit_action(
         logger.error(f"Failed to log audit action: {e}")
         # Don't raise exception as audit logging failure shouldn't break the main operation
 
-async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(security)):
-    """Get current authenticated user from database"""
+async def get_current_user(request: Request, credentials: HTTPAuthorizationCredentials = Depends(security)):
+    """Get current authenticated user from database with enhanced security validation"""
     try:
         token = credentials.credentials
-        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        payload = jwt.decode(token, str(SECRET_KEY), algorithms=[ALGORITHM])
         user_id: str = payload.get("sub")
         if user_id is None:
             raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
+                status_code=HTTP_401_UNAUTHORIZED,
                 detail="Invalid authentication credentials",
                 headers={"WWW-Authenticate": "Bearer"},
             )
+    except jwt.ExpiredSignatureError:
+        raise HTTPException(
+            status_code=HTTP_401_UNAUTHORIZED,
+            detail="Token has expired",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    except jwt.InvalidTokenError:
+        raise HTTPException(
+            status_code=HTTP_401_UNAUTHORIZED,
+            detail="Invalid authentication credentials",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
     except jwt.PyJWTError:
         raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
+            status_code=HTTP_401_UNAUTHORIZED,
             detail="Invalid authentication credentials",
             headers={"WWW-Authenticate": "Bearer"},
         )
     
+    # Validate user ID format
+    if not validate_uuid(user_id):
+        raise HTTPException(
+            status_code=HTTP_401_UNAUTHORIZED,
+            detail="Invalid user ID format",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    
     # Get user from database
-    query = "SELECT * FROM users WHERE id = %s AND is_active = true AND is_deleted = false"
-    user = execute_query(query, (user_id,), fetch="one")
+    user = safe_get_user_by_id(user_id)
     
     if user is None:
         raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
+            status_code=HTTP_401_UNAUTHORIZED,
             detail="User not found or inactive",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    
+    # Check if user is still active
+    if not user.get("is_active"):
+        raise HTTPException(
+            status_code=HTTP_401_UNAUTHORIZED,
+            detail="User account is disabled",
             headers={"WWW-Authenticate": "Bearer"},
         )
     
     # Check if session is still active in database
     session_query = """
-        SELECT id FROM user_sessions 
+        SELECT id, expires_at FROM user_sessions 
         WHERE session_token = %s AND user_id = %s AND is_active = true
         AND expires_at > CURRENT_TIMESTAMP
     """
@@ -573,21 +844,48 @@ async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(s
     
     if active_session is None:
         raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
+            status_code=HTTP_401_UNAUTHORIZED,
             detail="Session expired or invalid",
             headers={"WWW-Authenticate": "Bearer"},
         )
+    
+    # Enhanced session security validation if request is available
+    if request and not validate_session_security(user_id, token, request):
+        # Invalidate suspicious session
+        invalidate_query = """
+            UPDATE user_sessions 
+            SET is_active = false
+            WHERE session_token = %s AND user_id = %s
+        """
+        execute_query(invalidate_query, (token, user_id))
+        
+        raise HTTPException(
+            status_code=HTTP_401_UNAUTHORIZED,
+            detail="Session security validation failed",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    
+    # Update session activity
+    if request:
+        update_session_activity(user_id, token)
     
     return dict(user)
 
 # API Endpoints
 
 @app.post("/auth/login", response_model=TokenResponse)
-async def login(user_login: UserLogin, request: Request):
+@limiter.limit("5/minute")
+async def login(request: Request, user_login: UserLogin):
     """Authenticate user and return tokens"""
-    # Find user by username
-    query = "SELECT * FROM users WHERE username = %s AND is_deleted = false"
-    user = execute_query(query, (user_login.username,), fetch="one")
+    # Find user by username with sanitization
+    username = sanitize_input(user_login.username, 50)
+    if not username:
+        raise HTTPException(
+            status_code=HTTP_400_BAD_REQUEST,
+            detail="Invalid username format"
+        )
+    
+    user = safe_get_user_by_username(username)
     
     if not user:
         log_audit_action(
@@ -597,7 +895,7 @@ async def login(user_login: UserLogin, request: Request):
             new_values={"username": user_login.username, "result": "user_not_found"}
         )
         raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
+            status_code=HTTP_401_UNAUTHORIZED,
             detail="Invalid username or password"
         )
     
@@ -607,7 +905,7 @@ async def login(user_login: UserLogin, request: Request):
     # Check if account is locked
     if user_dict.get("account_locked_until") and user_dict["account_locked_until"] > datetime.now(timezone.utc):
         raise HTTPException(
-            status_code=status.HTTP_423_LOCKED,
+            status_code=HTTP_423_LOCKED,
             detail=f"Account locked until {user_dict['account_locked_until']}"
         )
     
@@ -644,7 +942,7 @@ async def login(user_login: UserLogin, request: Request):
         )
         
         raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
+            status_code=HTTP_401_UNAUTHORIZED,
             detail="Invalid username or password"
         )
     
@@ -744,7 +1042,7 @@ async def logout(request: Request, current_user: dict = Depends(get_current_user
             return {"message": "Logout successful"}
         else:
             raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
+                status_code=HTTP_400_BAD_REQUEST,
                 detail="No valid authentication token provided"
             )
             
@@ -763,7 +1061,7 @@ async def get_user_sessions(
     # Only allow users to view their own sessions or admins to view any
     if current_user["id"] != user_id and current_user["role"] not in ["admin", "super_admin"]:
         raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
+            status_code=HTTP_403_FORBIDDEN,
             detail="Not authorized to view these sessions"
         )
     
@@ -796,7 +1094,7 @@ async def revoke_session(
         
         if not existing_session:
             raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
+                status_code=HTTP_404_NOT_FOUND,
                 detail="Session not found or already inactive"
             )
         
@@ -806,7 +1104,7 @@ async def revoke_session(
             SET is_active = false, updated_at = %s
             WHERE session_token = %s AND user_id = %s AND is_active = true
         """
-        rows_affected = execute_query(update_query, (datetime.utcnow(), session_token, user_id))
+        rows_affected = execute_query(update_query, (datetime.now(timezone.utc), session_token, user_id))
         
         if rows_affected and rows_affected > 0:
             log_audit_action(
@@ -817,7 +1115,7 @@ async def revoke_session(
             return {"message": "Session revoked successfully"}
         else:
             raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                status_code=HTTP_500_INTERNAL_SERVER_ERROR,
                 detail="Failed to revoke session"
             )
             
@@ -826,7 +1124,7 @@ async def revoke_session(
     except Exception as e:
         logger.error(f"Error revoking session: {e}")
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            status_code=HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to revoke session"
         )
 
@@ -867,7 +1165,7 @@ async def refresh_session(request: Request, current_user: dict = Depends(get_cur
                 )
                 
                 raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    status_code=HTTP_401_UNAUTHORIZED,
                     detail="Session expired due to automatic midnight logout"
                 )
             
@@ -877,7 +1175,7 @@ async def refresh_session(request: Request, current_user: dict = Depends(get_cur
             time_until_midnight = (next_midnight - current_time).total_seconds()
             
             # Calculate time until token expiration
-            payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+            payload = jwt.decode(token, str(SECRET_KEY), algorithms=[ALGORITHM])
             token_exp = datetime.fromtimestamp(payload['exp'], tz=timezone.utc)
             time_until_exp = (token_exp - datetime.now(timezone.utc)).total_seconds()
             
@@ -891,28 +1189,29 @@ async def refresh_session(request: Request, current_user: dict = Depends(get_cur
             }
         else:
             raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
+                status_code=HTTP_400_BAD_REQUEST,
                 detail="No valid authentication token provided"
             )
             
     except jwt.PyJWTError:
         raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
+            status_code=HTTP_401_UNAUTHORIZED,
             detail="Invalid token"
         )
     except Exception as e:
         logger.error(f"Session refresh error: {str(e)}")
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            status_code=HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to refresh session"
         )
 
 # ==================== PASSWORD RESET ENDPOINTS ====================
 
 @app.post("/auth/forgot-password")
+@limiter.limit("3/hour")
 async def forgot_password(
-    forgot_request: ForgotPasswordRequest,
-    request: Request
+    request: Request,
+    forgot_request: ForgotPasswordRequest
 ):
     """Initiate password reset process"""
     try:
@@ -996,21 +1295,22 @@ async def forgot_password(
     except Exception as e:
         logger.error(f"Password reset request error: {str(e)}")
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            status_code=HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to process password reset request"
         )
 
 @app.post("/auth/reset-password")
+@limiter.limit("5/hour")
 async def reset_password(
-    reset_request: ResetPasswordRequest,
-    request: Request
+    request: Request,
+    reset_request: ResetPasswordRequest
 ):
     """Complete password reset process"""
     try:
         # Validate that passwords match
         if reset_request.new_password != reset_request.confirm_password:
             raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
+                status_code=HTTP_400_BAD_REQUEST,
                 detail="Passwords do not match"
             )
         
@@ -1019,7 +1319,7 @@ async def reset_password(
         
         if not token_data:
             raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
+                status_code=HTTP_400_BAD_REQUEST,
                 detail="Invalid or expired reset token"
             )
         
@@ -1045,7 +1345,7 @@ async def reset_password(
         
         if rows_affected == 0:
             raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
+                status_code=HTTP_400_BAD_REQUEST,
                 detail="Unable to reset password - user not found"
             )
         
@@ -1083,7 +1383,7 @@ async def reset_password(
     except Exception as e:
         logger.error(f"Password reset completion error: {str(e)}")
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            status_code=HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to reset password"
         )
 
@@ -1095,7 +1395,7 @@ async def verify_reset_token(token: str):
         
         if not token_data:
             raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
+                status_code=HTTP_400_BAD_REQUEST,
                 detail="Invalid or expired reset token"
             )
         
@@ -1110,7 +1410,7 @@ async def verify_reset_token(token: str):
     except Exception as e:
         logger.error(f"Token verification error: {str(e)}")
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            status_code=HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to verify reset token"
         )
 
@@ -1122,12 +1422,26 @@ async def get_user(
     current_user: dict = Depends(get_current_user)
 ):
     """Get a specific user"""
+    # Validate user ID format
+    if not validate_uuid(user_id):
+        raise HTTPException(
+            status_code=HTTP_400_BAD_REQUEST,
+            detail="Invalid user ID format"
+        )
+    
+    # Check permissions
+    if current_user.get("role") not in ["admin", "super_admin"] and current_user.get("id") != user_id:
+        raise HTTPException(
+            status_code=HTTP_403_FORBIDDEN,
+            detail="Insufficient permissions to view this user"
+        )
+    
     query = "SELECT * FROM users WHERE id = %s AND is_deleted = false"
     user = execute_query(query, (user_id,), fetch="one")
     
     if not user:
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
+            status_code=HTTP_404_NOT_FOUND,
             detail="User not found"
         )
     
@@ -1143,6 +1457,13 @@ async def get_users(
     current_user: dict = Depends(get_current_user)
 ):
     """Get paginated list of users with optional filtering"""
+    
+    # Check permissions for viewing users
+    if current_user.get("role") not in ["admin", "super_admin", "operator"]:
+        raise HTTPException(
+            status_code=HTTP_403_FORBIDDEN,
+            detail="Insufficient permissions to view users"
+        )
     
     # Validate pagination parameters
     if page < 1:
@@ -1212,10 +1533,11 @@ async def get_users(
 
 # ==================== USER CRUD OPERATIONS ====================
 
-@app.post("/users", response_model=UserResponse, status_code=status.HTTP_201_CREATED)
+@app.post("/users", response_model=UserResponse, status_code=HTTP_201_CREATED)
+@limiter.limit("10/hour")
 async def create_user(
-    user_data: UserCreate,
     request: Request,
+    user_data: UserCreate,
     current_user: dict = Depends(get_current_user)
 ):
     """Create a new user (admin/super_admin only)"""
@@ -1223,26 +1545,42 @@ async def create_user(
     # Check permissions
     if current_user.get("role") not in ["admin", "super_admin"]:
         raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
+            status_code=HTTP_403_FORBIDDEN,
             detail="Insufficient permissions to create users"
         )
     
     try:
+        # Sanitize and validate username
+        username = sanitize_input(user_data.username, 50)
+        if not username or len(username) < 3:
+            raise HTTPException(
+                status_code=HTTP_400_BAD_REQUEST,
+                detail="Username must be at least 3 characters and contain valid characters"
+            )
+        
         # Check if username already exists
         check_query = "SELECT id FROM users WHERE username = %s AND is_deleted = false"
-        existing_user = execute_query(check_query, (user_data.username,), fetch="one")
+        existing_user = execute_query(check_query, (username,), fetch="one")
         if existing_user:
             raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
+                status_code=HTTP_400_BAD_REQUEST,
                 detail="Username already exists"
+            )
+        
+        # Validate email format (already validated by EmailStr but double-check)
+        email = str(user_data.email).lower().strip()
+        if not email or len(email) > 255:
+            raise HTTPException(
+                status_code=HTTP_400_BAD_REQUEST,
+                detail="Invalid email format"
             )
         
         # Check if email already exists
         check_email_query = "SELECT id FROM users WHERE email = %s AND is_deleted = false"
-        existing_email = execute_query(check_email_query, (user_data.email,), fetch="one")
+        existing_email = execute_query(check_email_query, (email,), fetch="one")
         if existing_email:
             raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
+                status_code=HTTP_400_BAD_REQUEST,
                 detail="Email already exists"
             )
         
@@ -1261,12 +1599,12 @@ async def create_user(
         
         params = (
             user_id,
-            user_data.username,
-            user_data.email,
+            username,
+            email,
             password_hash,
-            user_data.first_name,
-            user_data.last_name,
-            user_data.phone,
+            sanitize_input(user_data.first_name, 100),
+            sanitize_input(user_data.last_name, 100),
+            sanitize_input(user_data.phone, 20) if user_data.phone else None,
             user_data.role,
             user_data.is_active,
             False,  # is_deleted
@@ -1307,7 +1645,7 @@ async def create_user(
     except Exception as e:
         logger.error(f"Failed to create user: {e}")
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            status_code=HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to create user"
         )
 
@@ -1325,7 +1663,7 @@ async def update_user(
     user = execute_query(user_query, (user_id,), fetch="one")
     if not user:
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
+            status_code=HTTP_404_NOT_FOUND,
             detail="User not found"
         )
     
@@ -1339,7 +1677,7 @@ async def update_user(
     
     if not (is_self_update or is_admin):
         raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
+            status_code=HTTP_403_FORBIDDEN,
             detail="Insufficient permissions to update this user"
         )
     
@@ -1348,14 +1686,14 @@ async def update_user(
         # Users can only update their basic info, not role or active status
         if user_data.role is not None or user_data.is_active is not None:
             raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
+                status_code=HTTP_403_FORBIDDEN,
                 detail="Cannot change role or active status"
             )
     
     # Super admin restrictions
     if target_user_role == "super_admin" and current_user_role != "super_admin":
         raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
+            status_code=HTTP_403_FORBIDDEN,
             detail="Only super admins can modify super admin accounts"
         )
     
@@ -1367,7 +1705,7 @@ async def update_user(
         new_values = {}
         
         # Check each field and add to update if provided
-        for field, value in user_data.dict(exclude_unset=True).items():
+        for field, value in user_data.model_dump(exclude_unset=True).items():
             if value is not None:
                 # Check for username uniqueness
                 if field == "username" and value != user["username"]:
@@ -1375,7 +1713,7 @@ async def update_user(
                     existing = execute_query(check_query, (value, user_id), fetch="one")
                     if existing:
                         raise HTTPException(
-                            status_code=status.HTTP_400_BAD_REQUEST,
+                            status_code=HTTP_400_BAD_REQUEST,
                             detail="Username already exists"
                         )
                 
@@ -1385,7 +1723,7 @@ async def update_user(
                     existing = execute_query(check_query, (value, user_id), fetch="one")
                     if existing:
                         raise HTTPException(
-                            status_code=status.HTTP_400_BAD_REQUEST,
+                            status_code=HTTP_400_BAD_REQUEST,
                             detail="Email already exists"
                         )
                 
@@ -1396,7 +1734,7 @@ async def update_user(
         
         if not update_fields:
             raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
+                status_code=HTTP_400_BAD_REQUEST,
                 detail="No fields to update"
             )
         
@@ -1436,7 +1774,7 @@ async def update_user(
     except Exception as e:
         logger.error(f"Failed to update user: {e}")
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            status_code=HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to update user"
         )
 
@@ -1451,7 +1789,7 @@ async def delete_user(
     # Check permissions
     if current_user.get("role") not in ["admin", "super_admin"]:
         raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
+            status_code=HTTP_403_FORBIDDEN,
             detail="Insufficient permissions to delete users"
         )
     
@@ -1460,21 +1798,21 @@ async def delete_user(
     user = execute_query(user_query, (user_id,), fetch="one")
     if not user:
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
+            status_code=HTTP_404_NOT_FOUND,
             detail="User not found"
         )
     
     # Prevent self-deletion
     if current_user.get("id") == user_id:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
+            status_code=HTTP_400_BAD_REQUEST,
             detail="Cannot delete your own account"
         )
     
     # Super admin protection
     if user["role"] == "super_admin" and current_user.get("role") != "super_admin":
         raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
+            status_code=HTTP_403_FORBIDDEN,
             detail="Only super admins can delete super admin accounts"
         )
     
@@ -1510,7 +1848,7 @@ async def delete_user(
     except Exception as e:
         logger.error(f"Failed to delete user: {e}")
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            status_code=HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to delete user"
         )
 
@@ -1528,7 +1866,7 @@ async def change_password(
     user = execute_query(user_query, (user_id,), fetch="one")
     if not user:
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
+            status_code=HTTP_404_NOT_FOUND,
             detail="User not found"
         )
     
@@ -1538,7 +1876,7 @@ async def change_password(
     
     if not (is_self_update or is_admin):
         raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
+            status_code=HTTP_403_FORBIDDEN,
             detail="Insufficient permissions to change this user's password"
         )
     
@@ -1546,14 +1884,14 @@ async def change_password(
     if is_self_update:
         if not verify_password(password_data.current_password, user["password_hash"]):
             raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
+                status_code=HTTP_400_BAD_REQUEST,
                 detail="Current password is incorrect"
             )
     
     # Super admin protection
     if user["role"] == "super_admin" and current_user.get("role") != "super_admin":
         raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
+            status_code=HTTP_403_FORBIDDEN,
             detail="Only super admins can change super admin passwords"
         )
     
@@ -1604,7 +1942,7 @@ async def change_password(
     except Exception as e:
         logger.error(f"Failed to change password: {e}")
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            status_code=HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to change password"
         )
 
@@ -1625,7 +1963,7 @@ async def get_audit_log(
     # Check permissions - only admin and super_admin can view audit logs
     if current_user.get("role") not in ["admin", "super_admin"]:
         raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
+            status_code=HTTP_403_FORBIDDEN,
             detail="Insufficient permissions to view audit logs"
         )
     
@@ -1657,7 +1995,7 @@ async def get_audit_log(
             params.append(start_dt)
         except ValueError:
             raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
+                status_code=HTTP_400_BAD_REQUEST,
                 detail="Invalid start_date format. Use ISO format (YYYY-MM-DDTHH:MM:SS)"
             )
     
@@ -1668,7 +2006,7 @@ async def get_audit_log(
             params.append(end_dt)
         except ValueError:
             raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
+                status_code=HTTP_400_BAD_REQUEST,
                 detail="Invalid end_date format. Use ISO format (YYYY-MM-DDTHH:MM:SS)"
             )
     
